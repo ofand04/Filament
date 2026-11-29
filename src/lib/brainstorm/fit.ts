@@ -5,9 +5,6 @@ const PAD_Y = 12;
 /** Boxes get wider first, up to this width, and only then taller. */
 const BOX_MAX_W = 380;
 const CIRCLE_MAX_D = 960;
-export const FONT_PX = 17;
-export const MIN_FONT_PX = 9;
-
 function textHeight(text: string, width: number, fontPx?: number): number {
   if (typeof document === "undefined") return 0;
   const host = document.createElement("div");
@@ -37,9 +34,9 @@ function textHeight(text: string, width: number, fontPx?: number): number {
   return height;
 }
 
-/** Does the text fit a circle of diameter d (text column = 72% of d)? */
+/** Does the text fit a circle of diameter d (text column = 76% of d)? */
 function fitsCircle(text: string, d: number, fontPx?: number): boolean {
-  const width = d * 0.72;
+  const width = d * 0.76;
   const height = textHeight(text, width * 0.97, fontPx);
   return Math.hypot(width, height) <= d - 14;
 }
@@ -65,22 +62,6 @@ export function fitSize(
   return { w, h: Math.max(base.h, Math.ceil(need(w) / 4) * 4) };
 }
 
-/**
- * Largest font size (px) at which the note fits a fixed-size container.
- * Used in Logic mode, where every box / circle keeps one size.
- */
-export function fitFont(text: string, shape: Idea["shape"], w: number, h: number): number {
-  if (!text.trim()) return FONT_PX;
-  for (let px = FONT_PX; px > MIN_FONT_PX; px -= 1) {
-    if (shape === "circle") {
-      if (fitsCircle(text, w, px)) return px;
-    } else if (textHeight(text, w - PAD_X * 2 - 2, px) <= h - PAD_Y * 2 - 2) {
-      return px;
-    }
-  }
-  return MIN_FONT_PX;
-}
-
 /** The idea at the size the user set (undo the text growth). */
 export function restoreBase(idea: Idea): Idea {
   if (idea.baseW == null) return idea;
@@ -88,10 +69,20 @@ export function restoreBase(idea: Idea): Idea {
   return { ...rest, w: baseW, h: baseH ?? idea.h };
 }
 
-/** Make the container fit its text. Pictures stay square. Safe to call repeatedly. */
+/** Make the container fit its text. Pictures retain their aspect ratio. */
 export function withFit(idea: Idea): Idea {
   const flat = restoreBase(idea);
-  if (flat.image) return flat;
+  if (flat.image) {
+    if (flat.shape === "circle") {
+      const d = Math.max(flat.w, flat.h, 96);
+      return { ...flat, w: d, h: d };
+    }
+    const ratio = flat.imageW && flat.imageH ? flat.imageW / flat.imageH : flat.w / Math.max(1, flat.h);
+    const side = Math.max(flat.w, flat.h, 48);
+    const w = ratio >= 1 ? side : side * ratio;
+    const h = ratio >= 1 ? side / ratio : side;
+    return { ...flat, w, h };
+  }
   const size = fitSize(flat, { w: flat.w, h: flat.h });
   return { ...flat, baseW: flat.w, baseH: flat.h, w: size.w, h: size.h };
 }

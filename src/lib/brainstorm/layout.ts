@@ -1,39 +1,19 @@
-import type { Idea, Shape } from "@/lib/brainstorm/types";
-import { restoreBase } from "@/lib/brainstorm/fit";
+import type { Idea } from "@/lib/brainstorm/types";
+import { withFit } from "@/lib/brainstorm/fit";
 
-/** Logic mode: one lattice of equal cells, one fixed size per shape. */
+/** Logic mode: one lattice with collision spacing based on each node's fitted size. */
 export const LOGIC_CELL = { w: 248, h: 168 };
-export const LOGIC_SIZE: Record<Shape, { w: number; h: number }> = {
-  box: { w: 200, h: 104 },
-  circle: { w: 136, h: 136 },
-};
 /** Outline drawn for each slot when guide lines are on. */
 export const GUIDE_SLOT = { w: LOGIC_CELL.w - 32, h: LOGIC_CELL.h - 32 };
 
-/** Pictures are squares; this fits inside one guide slot. */
-export const LOGIC_IMAGE = { w: 136, h: 136 };
-
-export function logicSize(shape: Shape, image?: boolean): { w: number; h: number } {
-  if (image) return LOGIC_IMAGE;
-  return LOGIC_SIZE[shape];
-}
-
-function key(cx: number, cy: number) {
-  return `${cx}:${cy}`;
-}
-
 /** Nearest free lattice slot (world center) to the given point. */
 export function pickCell(
-  ideas: Pick<Idea, "id" | "x" | "y">[],
+  ideas: Pick<Idea, "id" | "x" | "y" | "w" | "h" | "shape">[],
   selfId: string | null,
   x: number,
   y: number,
+  size: { w: number; h: number; shape?: Idea["shape"] } = { w: 200, h: 104, shape: "box" },
 ): { x: number; y: number } {
-  const taken = new Set<string>();
-  for (const idea of ideas) {
-    if (idea.id === selfId) continue;
-    taken.add(key(Math.round(idea.x / LOGIC_CELL.w), Math.round(idea.y / LOGIC_CELL.h)));
-  }
   const fx = x / LOGIC_CELL.w;
   const fy = y / LOGIC_CELL.h;
   const bx = Math.round(fx);
@@ -48,7 +28,17 @@ export function pickCell(
         if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
         const cx = bx + dx;
         const cy = by + dy;
-        if (taken.has(key(cx, cy))) continue;
+        const px = cx * LOGIC_CELL.w;
+        const py = cy * LOGIC_CELL.h;
+        const hw = size.w / 2 + 20;
+        const hh = (size.shape === "circle" ? size.w : size.h) / 2 + 20;
+        const collides = ideas.some((idea) => {
+          if (idea.id === selfId) return false;
+          const ihw = idea.w / 2 + 20;
+          const ihh = (idea.shape === "circle" ? idea.w : idea.h) / 2 + 20;
+          return Math.abs(px - idea.x) < hw + ihw && Math.abs(py - idea.y) < hh + ihh;
+        });
+        if (collides) continue;
         const dist = (cx - fx) ** 2 + (cy - fy) ** 2;
         if (dist < bestDist) {
           bestDist = dist;
@@ -62,18 +52,17 @@ export function pickCell(
   return { x: cell.cx * LOGIC_CELL.w, y: cell.cy * LOGIC_CELL.h };
 }
 
-/** Put every idea on the lattice at its uniform size, keeping the reading order (top to bottom, left to right). */
-export function relayoutLogic(ideas: Idea[]): Idea[] {
+/** Keep Logic-mode nodes on the lattice while retaining their content-fitted dimensions. */
+export function relayoutLogic(ideas: Idea[], fixed: Idea[] = []): Idea[] {
   const order = [...ideas].sort((a, b) => Math.round(a.y / 40) - Math.round(b.y / 40) || a.x - b.x);
-  const placed: Idea[] = [];
-  const byId = new Map<string, Idea>();
+  const placed: Idea[] = fixed.map((idea) => withFit(idea));
   for (const original of order) {
-    const idea = restoreBase(original);
-    const size = logicSize(idea.shape, Boolean(idea.image));
-    const spot = pickCell(placed, idea.id, idea.x, idea.y);
-    const next: Idea = { ...idea, x: spot.x, y: spot.y, w: size.w, h: size.h };
+    const idea = withFit(original);
+    const spot = pickCell(placed, idea.id, idea.x, idea.y, idea);
+    const next: Idea = { ...idea, x: spot.x, y: spot.y };
     placed.push(next);
-    byId.set(next.id, next);
   }
+  const byId = new Map<string, Idea>();
+  for (const idea of placed) byId.set(idea.id, idea);
   return ideas.map((idea) => byId.get(idea.id) ?? idea);
 }

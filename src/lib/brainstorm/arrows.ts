@@ -54,7 +54,7 @@ export function layoutArrows(board: Pick<Board, "ideas" | "arrows" | "background
     const end = merged ? offsetPoint(toPt, arrow.toPort, STUB) : toPt;
     items.push({
       arrow,
-      curve: curve(fromPt, arrow.fromPort, end, arrow.toPort),
+      curve: curve(fromPt, arrow.fromPort, end, arrow.toPort, arrow.control1, arrow.control2),
       color: arrowColor(arrow, from, background),
       merged,
     });

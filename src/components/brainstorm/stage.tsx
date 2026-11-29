@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   clamp,
   clientToWorld,
@@ -24,14 +24,18 @@ import {
 } from "@/lib/brainstorm/arrows";
 import { isLight, mixTwo } from "@/lib/brainstorm/color";
 import { GUIDE_SLOT, LOGIC_CELL } from "@/lib/brainstorm/layout";
-import { fitFont } from "@/lib/brainstorm/fit";
 import { COPPER, MAX_TEXT, toneOf } from "@/lib/brainstorm/types";
-import type { ArrowStyle, Camera, Idea, Port } from "@/lib/brainstorm/types";
+import type { ArrowStyle, Camera, Idea, Point as WorldPoint, Port, Shape } from "@/lib/brainstorm/types";
 
 type Session =
   | { kind: "pan"; x: number; y: number; moved: boolean }
   | { kind: "move"; id: string; ox: number; oy: number; px: number; py: number; moved: boolean }
   | { kind: "link"; fromId: string; fromPort: Port; moved: boolean }
+  | { kind: "resize-idea"; id: string; startX: number; startY: number; w: number; h: number; moved: boolean }
+  | { kind: "draw-boundary"; shape: Shape; startX: number; startY: number; moved: boolean }
+  | { kind: "move-boundary"; id: string; startX: number; startY: number; x: number; y: number; moved: boolean }
+  | { kind: "resize-boundary"; id: string; startX: number; startY: number; w: number; h: number; moved: boolean }
+  | { kind: "arrow-control"; id: string; which: "control1" | "control2"; other: WorldPoint; startX: number; startY: number; moved: boolean }
   | { kind: "pinch" };
 
 type Hit = { id: string; port: Port | null };
@@ -76,9 +80,9 @@ export function BoardStage({
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [hoverId, setHoverId] = useState<string | null>(null);
   const [cursor, setCursor] = useState<Point | null>(null);
+  const [boundaryDraft, setBoundaryDraft] = useState<{ shape: Shape; x: number; y: number; w: number; h: number } | null>(null);
   const [snap, setSnap] = useState<{ id: string; port: Port } | null>(null);
   const [panning, setPanning] = useState(false);
-  const [fontRev, setFontRev] = useState(0);
 
   // Web fonts load after first paint: measure again once they are in so boxes fit the real glyphs.
   useEffect(() => {
@@ -88,7 +92,6 @@ export function BoardStage({
     fonts.ready.then(() => {
       if (!alive) return;
       useStudio.getState().refitAll();
-      setFontRev((n) => n + 1);
     });
     return () => {
       alive = false;
@@ -198,6 +201,71 @@ export function BoardStage({
         useStudio.getState().moveIdea(drag.id, drag.ox + (world.x - drag.px), drag.oy + (world.y - drag.py));
         return;
       }
+      if (drag.kind === "draw-boundary") {
+        const world = worldAt(event.clientX, event.clientY);
+        if (!drag.moved && Math.hypot(world.x - drag.startX, world.y - drag.startY) < 3) return;
+        drag.moved = true;
+        setBoundaryDraft({
+          shape: drag.shape,
+          x: (drag.startX + world.x) / 2,
+          y: (drag.startY + world.y) / 2,
+          w: Math.max(1, Math.abs(world.x - drag.startX)),
+          h: Math.max(1, Math.abs(world.y - drag.startY)),
+        });
+        return;
+      }
+      if (drag.kind === "resize-idea") {
+        const world = worldAt(event.clientX, event.clientY);
+        const dx = world.x - drag.startX;
+        const dy = world.y - drag.startY;
+        if (!drag.moved && Math.hypot(dx, dy) < 3) return;
+        if (!drag.moved) {
+          useStudio.getState().beginGesture();
+          onDraggingRef.current(true);
+        }
+        drag.moved = true;
+        useStudio.getState().resizeIdea(drag.id, drag.w + dx, drag.h + dy);
+        return;
+      }
+      if (drag.kind === "move-boundary") {
+        const world = worldAt(event.clientX, event.clientY);
+        const dx = world.x - drag.startX;
+        const dy = world.y - drag.startY;
+        if (!drag.moved && Math.hypot(dx, dy) < 3) return;
+        if (!drag.moved) {
+          useStudio.getState().beginGesture();
+          onDraggingRef.current(true);
+        }
+        drag.moved = true;
+        useStudio.getState().moveBoundary(drag.id, drag.x + dx, drag.y + dy);
+        return;
+      }
+      if (drag.kind === "resize-boundary") {
+        const world = worldAt(event.clientX, event.clientY);
+        const dx = world.x - drag.startX;
+        const dy = world.y - drag.startY;
+        if (!drag.moved && Math.hypot(dx, dy) < 3) return;
+        if (!drag.moved) {
+          useStudio.getState().beginGesture();
+          onDraggingRef.current(true);
+        }
+        drag.moved = true;
+        useStudio.getState().resizeBoundary(drag.id, drag.w + dx * 2, drag.h + dy * 2);
+        return;
+      }
+      if (drag.kind === "arrow-control") {
+        const world = worldAt(event.clientX, event.clientY);
+        if (!drag.moved && Math.hypot(world.x - drag.startX, world.y - drag.startY) < 3) return;
+        if (!drag.moved) {
+          useStudio.getState().beginGesture();
+          onDraggingRef.current(true);
+        }
+        drag.moved = true;
+        useStudio.getState().updateArrow(drag.id, drag.which === "control1"
+          ? { control1: world, control2: drag.other }
+          : { control1: drag.other, control2: world });
+        return;
+      }
       const world = worldAt(event.clientX, event.clientY);
       const ideas = useStudio.getState().active().ideas;
       const from = ideas.find((idea) => idea.id === drag.fromId);
@@ -234,6 +302,23 @@ export function BoardStage({
       if (!drag || drag.kind === "pinch") return;
       const state = useStudio.getState();
       if (drag.kind === "move") {
+        if (drag.moved) state.endGesture();
+        return;
+      }
+      if (drag.kind === "draw-boundary") {
+        if (event.type !== "pointercancel" && drag.moved) {
+          const world = worldAt(event.clientX, event.clientY);
+          state.addBoundary(drag.shape, drag.startX, drag.startY, world.x, world.y);
+        }
+        setBoundaryDraft(null);
+        return;
+      }
+      if (
+        drag.kind === "resize-idea" ||
+        drag.kind === "move-boundary" ||
+        drag.kind === "resize-boundary" ||
+        drag.kind === "arrow-control"
+      ) {
         if (drag.moved) state.endGesture();
         return;
       }
@@ -285,6 +370,132 @@ export function BoardStage({
     const state = useStudio.getState();
     const ideas = state.active().ideas;
     const draft = state.linkDraft;
+
+    const resizeIdeaEl = target.closest("[data-resize-idea]");
+    if (resizeIdeaEl) {
+      const id = resizeIdeaEl.getAttribute("data-resize-idea");
+      const idea = ideas.find((item) => item.id === id);
+      if (!id || !idea || state.active().mode !== "free") return;
+      const world = clientToWorld(
+        event.clientX,
+        event.clientY,
+        viewportRef.current?.getBoundingClientRect() ?? new DOMRect(),
+        state.active().camera,
+      );
+      state.select({ kind: "idea", id });
+      session.current = { kind: "resize-idea", id, startX: world.x, startY: world.y, w: idea.w, h: idea.h, moved: false };
+      setEditingId(null);
+      return;
+    }
+
+    const resizeBoundaryEl = target.closest("[data-resize-boundary]");
+    if (resizeBoundaryEl) {
+      const id = resizeBoundaryEl.getAttribute("data-resize-boundary");
+      const boundary = (state.active().boundaries ?? []).find((item) => item.id === id);
+      if (!id || !boundary) return;
+      const world = clientToWorld(
+        event.clientX,
+        event.clientY,
+        viewportRef.current?.getBoundingClientRect() ?? new DOMRect(),
+        state.active().camera,
+      );
+      state.select({ kind: "boundary", id });
+      session.current = {
+        kind: "resize-boundary",
+        id,
+        startX: world.x,
+        startY: world.y,
+        w: boundary.w,
+        h: boundary.h,
+        moved: false,
+      };
+      setEditingId(null);
+      return;
+    }
+
+    const arrowHandleEl = target.closest("[data-arrow-handle]");
+    if (arrowHandleEl) {
+      const id = arrowHandleEl.getAttribute("data-arrow");
+      const which = arrowHandleEl.getAttribute("data-arrow-handle");
+      if (!id || (which !== "control1" && which !== "control2")) return;
+      const item = layoutArrows(state.active()).items.find((entry) => entry.arrow.id === id);
+      if (!item) return;
+      const world = clientToWorld(
+        event.clientX,
+        event.clientY,
+        viewportRef.current?.getBoundingClientRect() ?? new DOMRect(),
+        state.active().camera,
+      );
+      state.select({ kind: "arrow", id });
+      session.current = {
+        kind: "arrow-control",
+        id,
+        which,
+        other: which === "control1" ? item.curve.c2 : item.curve.c1,
+        startX: world.x,
+        startY: world.y,
+        moved: false,
+      };
+      setEditingId(null);
+      return;
+    }
+
+    if (state.tool === "frame-box" || state.tool === "frame-circle") {
+      const world = clientToWorld(
+        event.clientX,
+        event.clientY,
+        viewportRef.current?.getBoundingClientRect() ?? new DOMRect(),
+        state.active().camera,
+      );
+      session.current = {
+        kind: "draw-boundary",
+        shape: state.tool === "frame-circle" ? "circle" : "box",
+        startX: world.x,
+        startY: world.y,
+        moved: false,
+      };
+      setBoundaryDraft({
+        shape: state.tool === "frame-circle" ? "circle" : "box",
+        x: world.x,
+        y: world.y,
+        w: 1,
+        h: 1,
+      });
+      state.select(null);
+      state.setLinkDraft(null);
+      setEditingId(null);
+      return;
+    }
+
+    const boundaryHitEl = target.closest("[data-boundary-hit]");
+    if (boundaryHitEl) {
+      const id = boundaryHitEl.getAttribute("data-boundary-hit");
+      const boundary = (state.active().boundaries ?? []).find((item) => item.id === id);
+      if (!id || !boundary) return;
+      if (state.tool === "pan") {
+        session.current = { kind: "pan", x: event.clientX, y: event.clientY, moved: false };
+        return;
+      }
+      const world = clientToWorld(
+        event.clientX,
+        event.clientY,
+        viewportRef.current?.getBoundingClientRect() ?? new DOMRect(),
+        state.active().camera,
+      );
+      state.select({ kind: "boundary", id });
+      state.setLinkDraft(null);
+      session.current = {
+        kind: "move-boundary",
+        id,
+        startX: world.x,
+        startY: world.y,
+        x: boundary.x,
+        y: boundary.y,
+        moved: false,
+      };
+      setEditingId(null);
+      return;
+    }
 
     const portEl = target.closest("[data-port]");
     const ideaEl = target.closest("[data-idea]");
@@ -371,7 +582,8 @@ export function BoardStage({
   function onDoubleClick(event: React.MouseEvent) {
     const target = event.target;
     if (!(target instanceof Element)) return;
-    if (target.closest("textarea, input, button, [data-port], [data-arrow]")) return;
+    if (target.closest("textarea, input, button, [data-port], [data-arrow], [data-boundary-hit]")) return;
+    if (useStudio.getState().tool === "frame-box" || useStudio.getState().tool === "frame-circle") return;
     const ideaEl = target.closest("[data-idea]");
     if (ideaEl) {
       const id = ideaEl.getAttribute("data-idea");
@@ -426,6 +638,95 @@ export function BoardStage({
     >
       {board.grid && size.w > 0 && <Guides camera={board.camera} size={size} background={background} />}
 
+      <svg className="pointer-events-none absolute inset-0 h-full w-full" aria-label="Boundaries">
+        {(board.boundaries ?? []).map((boundary) => {
+          const selected = selection?.kind === "boundary" && selection.id === boundary.id;
+          const center = project({ x: boundary.x, y: boundary.y });
+          const width = boundary.w * board.camera.zoom;
+          const height = boundary.h * board.camera.zoom;
+          const stroke = selected ? COPPER : "var(--color-muted)";
+          return (
+            <g key={boundary.id}>
+              {boundary.shape === "circle" ? (
+                <circle
+                  cx={center.x}
+                  cy={center.y}
+                  r={Math.min(width, height) / 2}
+                  fill="none"
+                  stroke={stroke}
+                  strokeWidth={selected ? 2.5 : 2}
+                  strokeDasharray="9 8"
+                />
+              ) : (
+                <rect
+                  x={center.x - width / 2}
+                  y={center.y - height / 2}
+                  width={width}
+                  height={height}
+                  rx={14 * board.camera.zoom}
+                  fill="none"
+                  stroke={stroke}
+                  strokeWidth={selected ? 2.5 : 2}
+                  strokeDasharray="9 8"
+                />
+              )}
+              {boundary.shape === "circle" ? (
+                <circle
+                  data-boundary-hit={boundary.id}
+                  cx={center.x}
+                  cy={center.y}
+                  r={Math.min(width, height) / 2}
+                  fill="none"
+                  stroke="transparent"
+                  strokeWidth={20}
+                  className="pointer-events-auto"
+                  style={{ pointerEvents: "stroke" }}
+                />
+              ) : (
+                <rect
+                  data-boundary-hit={boundary.id}
+                  x={center.x - width / 2}
+                  y={center.y - height / 2}
+                  width={width}
+                  height={height}
+                  rx={14 * board.camera.zoom}
+                  fill="none"
+                  stroke="transparent"
+                  strokeWidth={20}
+                  className="pointer-events-auto"
+                  style={{ pointerEvents: "stroke" }}
+                />
+              )}
+            </g>
+          );
+        })}
+        {boundaryDraft && (
+          boundaryDraft.shape === "circle" ? (
+            <circle
+              cx={project({ x: boundaryDraft.x, y: boundaryDraft.y }).x}
+              cy={project({ x: boundaryDraft.x, y: boundaryDraft.y }).y}
+              r={Math.max(boundaryDraft.w, boundaryDraft.h) * board.camera.zoom / 2}
+              fill="none"
+              stroke={COPPER}
+              strokeWidth={2}
+              strokeDasharray="7 6"
+            />
+          ) : (
+            <rect
+              x={project({ x: boundaryDraft.x, y: boundaryDraft.y }).x - boundaryDraft.w * board.camera.zoom / 2}
+              y={project({ x: boundaryDraft.x, y: boundaryDraft.y }).y - boundaryDraft.h * board.camera.zoom / 2}
+              width={boundaryDraft.w * board.camera.zoom}
+              height={boundaryDraft.h * board.camera.zoom}
+              rx={14 * board.camera.zoom}
+              fill="none"
+              stroke={COPPER}
+              strokeWidth={2}
+              strokeDasharray="7 6"
+            />
+          )
+        )}
+      </svg>
+
       <div
         className="absolute left-1/2 top-1/2"
         style={{
@@ -440,8 +741,7 @@ export function BoardStage({
             selected={selection?.kind === "idea" && selection.id === idea.id}
             linking={linkDraft?.fromId === idea.id}
             editing={editingId === idea.id}
-            logic={board.mode === "logic"}
-            fontRev={fontRev}
+            resizeEnabled={board.mode === "free"}
             onEdit={(value) => {
               useStudio.getState().beginGesture();
               useStudio.getState().updateIdea(idea.id, { text: value });
@@ -451,6 +751,24 @@ export function BoardStage({
           />
         ))}
       </div>
+
+      {(board.boundaries ?? []).map((boundary) => {
+        if (selection?.kind !== "boundary" || selection.id !== boundary.id) return null;
+        const point = project({
+          x: boundary.x + boundary.w / 2,
+          y: boundary.y + boundary.h / 2,
+        });
+        return (
+          <button
+            key={`resize-${boundary.id}`}
+            type="button"
+            data-resize-boundary={boundary.id}
+            aria-label="Resize boundary"
+            className="boundary-resize-handle absolute z-40 -translate-x-1/2 -translate-y-1/2"
+            style={{ left: point.x, top: point.y }}
+          />
+        );
+      })}
 
       <svg className="pointer-events-none absolute inset-0 h-full w-full">
         <defs>
@@ -498,6 +816,45 @@ export function BoardStage({
                   style={arrowStyle}
                   head={merged ? undefined : markerId(shown, arrowStyle)}
                 />
+                {hot && (
+                  <>
+                    <path
+                      d={`M ${project(c.from).x} ${project(c.from).y} L ${project(c.c1).x} ${project(c.c1).y} M ${project(c.to).x} ${project(c.to).y} L ${project(c.c2).x} ${project(c.c2).y}`}
+                      fill="none"
+                      stroke="var(--color-muted)"
+                      strokeWidth={1.25}
+                      strokeDasharray="4 4"
+                    />
+                    <circle
+                      data-arrow={arrow.id}
+                      data-arrow-handle="control1"
+                      role="button"
+                      aria-label="Reshape arrow start curve"
+                      cx={project(c.c1).x}
+                      cy={project(c.c1).y}
+                      r={7}
+                      fill={COPPER}
+                      stroke="var(--color-paper)"
+                      strokeWidth={2}
+                      className="pointer-events-auto"
+                      style={{ cursor: "grab", pointerEvents: "all" }}
+                    />
+                    <circle
+                      data-arrow={arrow.id}
+                      data-arrow-handle="control2"
+                      role="button"
+                      aria-label="Reshape arrow end curve"
+                      cx={project(c.c2).x}
+                      cy={project(c.c2).y}
+                      r={7}
+                      fill={COPPER}
+                      stroke="var(--color-paper)"
+                      strokeWidth={2}
+                      className="pointer-events-auto"
+                      style={{ cursor: "grab", pointerEvents: "all" }}
+                    />
+                  </>
+                )}
               </g>
             );
           })}
@@ -602,8 +959,7 @@ function IdeaNode({
   selected,
   linking,
   editing,
-  logic,
-  fontRev,
+  resizeEnabled,
   onEdit,
   onEditEnd,
   onHover,
@@ -612,8 +968,7 @@ function IdeaNode({
   selected: boolean;
   linking: boolean;
   editing: boolean;
-  logic: boolean;
-  fontRev: number;
+  resizeEnabled: boolean;
   onEdit: (value: string) => void;
   onEditEnd: () => void;
   onHover: (id: string | null) => void;
@@ -631,27 +986,19 @@ function IdeaNode({
   const tone = toneOf(idea.tone);
   const circle = idea.shape === "circle";
 
-  // Free mode: the container grows to fit the text, so text is never clipped.
-  // Logic mode: the container keeps one size, so the text shrinks to fit instead.
-  const fontPx = useMemo(
-    () => (logic && !idea.image ? fitFont(idea.text, idea.shape, idea.w, height) : undefined),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [logic, idea.image, idea.text, idea.shape, idea.w, height, fontRev],
-  );
-
-  // Keep the textarea exactly as tall as its text so it stays centred in the box / circle.
   useEffect(() => {
     const el = ref.current;
     if (!editing || !el) return;
     el.style.height = "auto";
     el.style.height = `${el.scrollHeight}px`;
-  }, [editing, idea.text, idea.w, fontPx]);
+  }, [editing, idea.text, idea.w, height]);
 
   return (
     <div
       data-idea={idea.id}
       data-shape={idea.shape}
       data-tone={idea.tone}
+      data-picture={idea.image ? "true" : "false"}
       data-selected={selected || linking ? "true" : "false"}
       className="idea-node absolute"
       style={{
@@ -668,20 +1015,20 @@ function IdeaNode({
       onPointerLeave={() => onHover(null)}
     >
       {idea.image ? (
-        <div className="h-full w-full p-1.5">
-          <img
-            src={idea.image}
-            alt={idea.text || "Imported picture"}
-            draggable={false}
-            className="pointer-events-none block h-full w-full select-none rounded-[0.5rem] object-contain"
-          />
-        </div>
+        <img
+          src={idea.image}
+          alt={idea.text || "Imported picture"}
+          draggable={false}
+          className={`pointer-events-none block h-full w-full select-none ${circle ? "rounded-full object-cover" : "rounded-[0.875rem] object-contain"}`}
+          onLoad={(event) => {
+            const image = event.currentTarget;
+            if (!idea.imageW || !idea.imageH) {
+              useStudio.getState().setPictureDimensions(idea.id, image.naturalWidth, image.naturalHeight);
+            }
+          }}
+        />
       ) : (
-        <div
-          className={`flex h-full items-center justify-center text-center ${
-            circle ? "p-0" : "px-4 py-3"
-          }`}
-        >
+        <div className={`flex h-full items-center justify-center text-center ${circle ? "p-0" : "px-4 py-3"}`}>
           {editing ? (
             <textarea
               ref={ref}
@@ -689,7 +1036,7 @@ function IdeaNode({
               maxLength={MAX_TEXT}
               placeholder="Write an idea"
               aria-label="Idea text"
-              style={{ ...(circle ? { width: "72%" } : {}), ...(fontPx ? { fontSize: fontPx } : {}) }}
+              style={circle ? { width: "76%" } : undefined}
               onChange={(event) => onEdit(event.target.value)}
               onBlur={onEditEnd}
               onPointerDown={(event) => event.stopPropagation()}
@@ -698,15 +1045,25 @@ function IdeaNode({
             <p
               className={`break-words ${idea.text ? "" : "opacity-45"}`}
               style={{
-                width: circle ? "72%" : "100%",
+                width: circle ? "76%" : "100%",
                 whiteSpace: "pre-wrap",
-                ...(fontPx ? { fontSize: fontPx } : {}),
+                overflowWrap: "anywhere",
+                margin: 0,
               }}
             >
               {idea.text || "New idea"}
             </p>
           )}
         </div>
+      )}
+      {selected && resizeEnabled && !editing && (
+        <button
+          type="button"
+          data-resize-idea={idea.id}
+          aria-label="Resize idea"
+          title="Drag to resize"
+          className="idea-resize-handle absolute -right-1 -bottom-1 z-50"
+        />
       )}
     </div>
   );

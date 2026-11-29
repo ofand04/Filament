@@ -153,8 +153,8 @@ export function SettingsPanel() {
               />
               <p className="mt-1.5 text-xs leading-relaxed text-muted">
                 {board.mode === "logic"
-                  ? "Boxes and circles snap to one tidy grid, all the same size."
-                  : "Place boxes and circles anywhere, any size."}
+                  ? "Ideas stay aligned to a tidy grid while each shape grows to fit its text."
+                  : "Place ideas anywhere, resize them from the corner, and let text fit the shape."}
               </p>
               <button
                 type="button"

@@ -2,6 +2,7 @@ import { create } from "zustand";
 import {
   defaultSize,
   fitCamera,
+  halfExtents,
   MIN_ZOOM,
   MAX_ZOOM,
   snap,
@@ -9,13 +10,14 @@ import {
 } from "@/lib/brainstorm/geometry";
 import { boardFromTemplate, INITIAL_ACTIVE, INITIAL_BOARDS } from "@/lib/brainstorm/templates";
 import { restoreBase, withFit } from "@/lib/brainstorm/fit";
-import { logicSize, pickCell, relayoutLogic } from "@/lib/brainstorm/layout";
+import { pickCell, relayoutLogic } from "@/lib/brainstorm/layout";
 import { notify } from "@/lib/notice";
 import { BOARD_DEFAULTS, IMAGE_SIDE, MAX_TEXT, TONES } from "@/lib/brainstorm/types";
 import { isHex } from "@/lib/brainstorm/color";
 import type {
   Arrow,
   ArrowStyle,
+  Boundary,
   Board,
   Camera,
   Idea,
@@ -31,7 +33,7 @@ import type {
 const STORAGE_KEY = "filament.boards.v1";
 const MAX_HIST = 50;
 
-type Snap = { ideas: Idea[]; arrows: Arrow[] };
+type Snap = { ideas: Idea[]; arrows: Arrow[]; boundaries: Boundary[] };
 type Hist = { past: Snap[]; future: Snap[] };
 
 type Persisted = { activeId: string; boards: Board[] };
@@ -60,12 +62,17 @@ export type StudioState = {
   beginGesture: () => void;
   endGesture: () => void;
   addIdea: (x: number, y: number, shape?: Shape, text?: string) => string;
-  addPicture: (x: number, y: number, image: string) => string;
+  addPicture: (x: number, y: number, image: string, imageW?: number, imageH?: number) => string;
+  setPictureDimensions: (id: string, imageW: number, imageH: number) => void;
+  addBoundary: (shape: Shape, x1: number, y1: number, x2: number, y2: number) => string;
   refitAll: () => void;
   moveIdea: (id: string, x: number, y: number) => void;
+  resizeIdea: (id: string, w: number, h: number) => void;
+  moveBoundary: (id: string, x: number, y: number) => void;
+  resizeBoundary: (id: string, w: number, h: number) => void;
   updateIdea: (id: string, patch: Partial<Pick<Idea, "text" | "tone" | "shape">>) => void;
   addArrow: (fromId: string, fromPort: Port, toId: string, toPort: Port) => void;
-  updateArrow: (id: string, patch: Partial<Pick<Arrow, "label" | "color">>) => void;
+  updateArrow: (id: string, patch: Partial<Pick<Arrow, "label" | "color" | "control1" | "control2">>) => void;
   setMode: (mode: Mode, view: { w: number; h: number }) => void;
   setGuides: (grid: boolean) => void;
   setArrowStyle: (style: ArrowStyle) => void;
@@ -85,6 +92,7 @@ function snapshot(board: Board): Snap {
   return {
     ideas: board.ideas.map((idea) => ({ ...idea })),
     arrows: board.arrows.map((arrow) => ({ ...arrow })),
+    boundaries: (board.boundaries ?? []).map((boundary) => ({ ...boundary })),
   };
 }
 
@@ -112,6 +120,103 @@ function isTone(value: unknown): value is Tone {
 
 function isPicture(value: unknown): value is string {
   return typeof value === "string" && value.startsWith("data:image/") && value.length < 4_000_000;
+}
+
+function isPoint(value: unknown): value is { x: number; y: number } {
+  if (!value || typeof value !== "object") return false;
+  const point = value as { x?: unknown; y?: unknown };
+  return typeof point.x === "number" && Number.isFinite(point.x) && typeof point.y === "number" && Number.isFinite(point.y);
+}
+
+const BOUNDARY_PAD = 18;
+
+function boundaryContains(boundary: Boundary, idea: Idea, pad = BOUNDARY_PAD): boolean {
+  const { hx, hy } = halfExtents(idea);
+  if (boundary.shape === "circle") {
+    const radius = Math.min(boundary.w, boundary.h) / 2 - pad;
+    const reach = idea.shape === "circle" ? idea.w / 2 : Math.hypot(hx, hy);
+    return radius >= reach && Math.hypot(idea.x - boundary.x, idea.y - boundary.y) + reach <= radius;
+  }
+  const left = boundary.x - boundary.w / 2 + pad;
+  const right = boundary.x + boundary.w / 2 - pad;
+  const top = boundary.y - boundary.h / 2 + pad;
+  const bottom = boundary.y + boundary.h / 2 - pad;
+  return idea.x - hx >= left && idea.x + hx <= right && idea.y - hy >= top && idea.y + hy <= bottom;
+}
+
+function clampIntoBoundary(boundary: Boundary, idea: Idea): { x: number; y: number } {
+  const { hx, hy } = halfExtents(idea);
+  if (boundary.shape === "circle") {
+    const frameRadius = Math.max(0, Math.min(boundary.w, boundary.h) / 2 - BOUNDARY_PAD);
+    const reach = idea.shape === "circle" ? idea.w / 2 : Math.hypot(hx, hy);
+    const maxDistance = Math.max(0, frameRadius - reach);
+    const dx = idea.x - boundary.x;
+    const dy = idea.y - boundary.y;
+    const distance = Math.hypot(dx, dy);
+    if (distance <= maxDistance || distance === 0) return { x: idea.x, y: idea.y };
+    const scale = maxDistance / distance;
+    return { x: boundary.x + dx * scale, y: boundary.y + dy * scale };
+  }
+  const minX = boundary.x - boundary.w / 2 + BOUNDARY_PAD + hx;
+  const maxX = boundary.x + boundary.w / 2 - BOUNDARY_PAD - hx;
+  const minY = boundary.y - boundary.h / 2 + BOUNDARY_PAD + hy;
+  const maxY = boundary.y + boundary.h / 2 - BOUNDARY_PAD - hy;
+  return {
+    x: minX <= maxX ? Math.min(maxX, Math.max(minX, idea.x)) : boundary.x,
+    y: minY <= maxY ? Math.min(maxY, Math.max(minY, idea.y)) : boundary.y,
+  };
+}
+
+function growBoundaryToFit(boundary: Boundary, idea: Idea): Boundary {
+  const { hx, hy } = halfExtents(idea);
+  if (boundary.shape === "circle") {
+    const reach = idea.shape === "circle" ? idea.w / 2 : Math.hypot(hx, hy);
+    const diameter = Math.max(boundary.w, boundary.h, 2 * (Math.hypot(idea.x - boundary.x, idea.y - boundary.y) + reach + BOUNDARY_PAD));
+    return { ...boundary, w: diameter, h: diameter };
+  }
+  return {
+    ...boundary,
+    w: Math.max(boundary.w, 2 * (Math.abs(idea.x - boundary.x) + hx + BOUNDARY_PAD)),
+    h: Math.max(boundary.h, 2 * (Math.abs(idea.y - boundary.y) + hy + BOUNDARY_PAD)),
+  };
+}
+
+function containingBoundary(idea: Idea, boundaries: Boundary[]): Boundary | undefined {
+  return boundaries
+    .filter((boundary) => boundaryContains(boundary, idea))
+    .sort((a, b) => a.w * a.h - b.w * b.h)[0];
+}
+
+function fitBoardIdeas(ideas: Idea[], mode: Mode, boundaries: Boundary[] = []): Idea[] {
+  const fitted = ideas.map((idea) => {
+    const sized = withFit(idea);
+    if (sized.boundaryId) return sized;
+    const owner = containingBoundary(sized, boundaries);
+    return owner ? { ...sized, boundaryId: owner.id } : sized;
+  });
+  if (mode !== "logic") return fitted;
+  const fixed = fitted.filter((idea) => Boolean(idea.boundaryId));
+  const movable = fitted.filter((idea) => !idea.boundaryId);
+  const arranged = relayoutLogic(movable, fixed);
+  const byId = new Map<string, Idea>();
+  for (const idea of arranged) byId.set(idea.id, idea);
+  return fitted.map((idea) => {
+    if (idea.boundaryId) return idea;
+    const positioned = byId.get(idea.id) ?? idea;
+    const owner = containingBoundary(positioned, boundaries);
+    return owner ? { ...positioned, boundaryId: owner.id } : positioned;
+  });
+}
+
+function fitBoardBoundaries(boundaries: Boundary[], ideas: Idea[]): Boundary[] {
+  let fitted = boundaries;
+  for (const idea of ideas) {
+    if (!idea.boundaryId) continue;
+    fitted = fitted.map((boundary) =>
+      boundary.id === idea.boundaryId ? growBoundaryToFit(boundary, idea) : boundary,
+    );
+  }
+  return fitted;
 }
 
 function isTemplate(value: unknown): value is Template {
@@ -144,6 +249,9 @@ export function sanitize(data: unknown): Persisted | null {
           shape: n.shape,
           tone: n.tone,
           ...(isPicture(n.image) ? { image: n.image } : {}),
+          ...(typeof n.imageW === "number" && n.imageW > 0 ? { imageW: n.imageW } : {}),
+          ...(typeof n.imageH === "number" && n.imageH > 0 ? { imageH: n.imageH } : {}),
+          ...(typeof n.boundaryId === "string" ? { boundaryId: n.boundaryId } : {}),
           ...(typeof n.baseW === "number" && typeof n.baseH === "number"
             ? { baseW: n.baseW, baseH: n.baseH }
             : {}),
@@ -151,6 +259,36 @@ export function sanitize(data: unknown): Persisted | null {
       }
     }
     const ids = new Set(ideas.map((idea) => idea.id));
+    const boundaries: Boundary[] = [];
+    if (Array.isArray(b.boundaries)) {
+      for (const item of b.boundaries) {
+        if (!item || typeof item !== "object") continue;
+        const boundary = item as Partial<Boundary>;
+        if (
+          typeof boundary.id === "string" &&
+          isShape(boundary.shape) &&
+          typeof boundary.x === "number" &&
+          typeof boundary.y === "number" &&
+          typeof boundary.w === "number" &&
+          typeof boundary.h === "number" &&
+          boundary.w >= 48 &&
+          boundary.h >= 48
+        ) {
+          boundaries.push({
+            id: boundary.id,
+            shape: boundary.shape,
+            x: boundary.x,
+            y: boundary.y,
+            w: boundary.w,
+            h: boundary.h,
+          });
+        }
+      }
+    }
+    const boundaryIds = new Set(boundaries.map((boundary) => boundary.id));
+    for (const idea of ideas) {
+      if (idea.boundaryId && !boundaryIds.has(idea.boundaryId)) delete idea.boundaryId;
+    }
     const arrows: Arrow[] = [];
     if (Array.isArray(b.arrows)) {
       for (const link of b.arrows) {
@@ -166,6 +304,8 @@ export function sanitize(data: unknown): Persisted | null {
           toPort: a.toPort,
           label: typeof a.label === "string" ? a.label.slice(0, 48) : "",
           ...(isHex(a.color) ? { color: a.color } : {}),
+          ...(isPoint(a.control1) ? { control1: { x: a.control1.x, y: a.control1.y } } : {}),
+          ...(isPoint(a.control2) ? { control2: { x: a.control2.x, y: a.control2.y } } : {}),
         });
       }
     }
@@ -176,6 +316,7 @@ export function sanitize(data: unknown): Persisted | null {
       template: isTemplate(b.template) ? b.template : "free",
       ideas,
       arrows,
+      boundaries,
       camera: {
         x: cam && typeof cam.x === "number" ? cam.x : 0,
         y: cam && typeof cam.y === "number" ? cam.y : 0,
@@ -344,7 +485,11 @@ export const useStudio = create<StudioState>((set, get) => {
 
     fit: (view) => {
       const board = currentBoard(get());
-      get().setCamera(fitCamera(board.ideas, view));
+      const bounds = [
+        ...board.ideas,
+        ...(board.boundaries ?? []).map((boundary) => ({ ...boundary, text: "", tone: "paper" as Tone })),
+      ];
+      get().setCamera(fitCamera(bounds, view));
     },
 
     beginGesture: () => {
@@ -367,55 +512,117 @@ export const useStudio = create<StudioState>((set, get) => {
       const state = get();
       const board = currentBoard(state);
       const nextShape = shape ?? shapeFor(board.template, state.freeShape);
-      const logic = board.mode === "logic";
-      const size = logic ? logicSize(nextShape) : defaultSize(nextShape);
-      const spot = logic ? pickCell(board.ideas, null, x, y) : { x: snap(x), y: snap(y) };
+      const size = defaultSize(nextShape);
+      const base = withFit({
+        id: "",
+        x,
+        y,
+        ...size,
+        text: text.slice(0, MAX_TEXT),
+        shape: nextShape,
+        tone: "paper",
+      });
+      const spot = board.mode === "logic"
+        ? pickCell(board.ideas, null, x, y, base)
+        : { x: snap(x), y: snap(y) };
       const id = uid();
       const tone: Tone = board.ideas.length % 5 === 4 ? "copper" : board.ideas.length % 2 ? "sand" : "paper";
+      const idea: Idea = { ...base, id, x: spot.x, y: spot.y, tone };
+      const owner = containingBoundary(idea, board.boundaries ?? []);
+      if (owner) idea.boundaryId = owner.id;
       mutate(true, (current) => ({
         ...current,
-        ideas: [
-          ...current.ideas,
-          {
-            id,
-            x: spot.x,
-            y: spot.y,
-            w: size.w,
-            h: size.h,
-            text: text.slice(0, MAX_TEXT),
-            shape: nextShape,
-            tone,
-          },
-        ],
+        ideas: [...current.ideas, idea],
       }));
       set({ selection: { kind: "idea", id }, tool: "select" });
       return id;
     },
 
-    addPicture: (x, y, image) => {
+    addPicture: (x, y, image, imageW = IMAGE_SIDE, imageH = IMAGE_SIDE) => {
       const state = get();
       const board = currentBoard(state);
-      const logic = board.mode === "logic";
-      const size = logic ? logicSize("box", true) : { w: IMAGE_SIDE, h: IMAGE_SIDE };
-      const spot = logic ? pickCell(board.ideas, null, x, y) : { x: snap(x), y: snap(y) };
+      const maxSide = board.mode === "logic" ? 136 : IMAGE_SIDE;
+      const scale = Math.min(1, maxSide / Math.max(imageW, imageH));
+      const w = imageW * scale;
+      const h = imageH * scale;
+      const base: Idea = {
+        id: "",
+        x,
+        y,
+        w,
+        h,
+        text: "",
+        shape: "box",
+        tone: "ink",
+        image,
+        imageW,
+        imageH,
+      };
+      const spot = board.mode === "logic"
+        ? pickCell(board.ideas, null, x, y, base)
+        : { x: snap(x), y: snap(y) };
       const id = uid();
+      const idea: Idea = { ...base, id, x: spot.x, y: spot.y };
+      const owner = containingBoundary(idea, board.boundaries ?? []);
+      if (owner) idea.boundaryId = owner.id;
       mutate(true, (current) => ({
         ...current,
-        ideas: [
-          ...current.ideas,
-          { id, x: spot.x, y: spot.y, w: size.w, h: size.h, text: "", shape: "box", tone: "ink", image },
-        ],
+        ideas: [...current.ideas, idea],
       }));
       set({ selection: { kind: "idea", id }, tool: "select" });
       return id;
+    },
+
+    setPictureDimensions: (id, imageW, imageH) => {
+      if (!Number.isFinite(imageW) || !Number.isFinite(imageH) || imageW <= 0 || imageH <= 0) return;
+      mutate(false, (board) => {
+        const updated = board.ideas.map((idea) => {
+          if (idea.id !== id || !idea.image || (idea.imageW && idea.imageH)) return idea;
+          return { ...idea, imageW, imageH };
+        });
+        const ideas = fitBoardIdeas(updated, board.mode, board.boundaries ?? []);
+        return {
+          ...board,
+          ideas,
+          boundaries: fitBoardBoundaries(board.boundaries ?? [], ideas),
+        };
+      });
+    },
+
+    addBoundary: (shape, x1, y1, x2, y2) => {
+      const board = currentBoard(get());
+      const dx = Math.max(120, Math.abs(x2 - x1));
+      const dy = Math.max(120, Math.abs(y2 - y1));
+      const diameter = Math.max(dx, dy);
+      const boundary: Boundary = {
+        id: uid(),
+        shape,
+        x: (x1 + x2) / 2,
+        y: (y1 + y2) / 2,
+        w: shape === "circle" ? diameter : dx,
+        h: shape === "circle" ? diameter : dy,
+      };
+      const boundaries = [...(board.boundaries ?? []), boundary];
+      const ideas = board.ideas.map((idea) => {
+        if (!boundaryContains(boundary, idea)) return idea;
+        return { ...idea, boundaryId: boundary.id };
+      });
+      mutate(true, (current) => ({ ...current, boundaries, ideas }));
+      set({ selection: { kind: "boundary", id: boundary.id }, tool: "select" });
+      return boundary.id;
     },
 
     refitAll: () => {
       const state = get();
       set({
-        boards: state.boards.map((board) =>
-          board.mode === "free" ? { ...board, ideas: board.ideas.map((idea) => withFit(idea)) } : board,
-        ),
+        boards: state.boards.map((board) => {
+          const ideas = fitBoardIdeas(board.ideas, board.mode, board.boundaries ?? []);
+          return {
+            ...board,
+            ideas,
+            boundaries: fitBoardBoundaries(board.boundaries ?? [], ideas),
+          };
+        }),
       });
     },
 
@@ -424,41 +631,129 @@ export const useStudio = create<StudioState>((set, get) => {
         ...board,
         ideas: board.ideas.map((idea) => {
           if (idea.id !== id) return idea;
-          if (board.mode === "logic") {
-            const spot = pickCell(board.ideas, id, x, y);
-            return { ...idea, x: spot.x, y: spot.y };
-          }
-          return { ...idea, x: snap(x), y: snap(y) };
+          const spot = board.mode === "logic"
+            ? pickCell(board.ideas, id, x, y, idea)
+            : { x: snap(x), y: snap(y) };
+          const moved = { ...idea, x: spot.x, y: spot.y };
+          const boundaries = board.boundaries ?? [];
+          const owner = idea.boundaryId
+            ? boundaries.find((boundary) => boundary.id === idea.boundaryId)
+            : containingBoundary(moved, boundaries);
+          if (!owner) return { ...moved, boundaryId: undefined };
+          const contained = clampIntoBoundary(owner, moved);
+          return { ...moved, ...contained, boundaryId: owner.id };
         }),
       }));
     },
 
+    resizeIdea: (id, w, h) => {
+      const board = currentBoard(get());
+      if (board.mode !== "free") return;
+      mutate(false, (current) => {
+        let resized: Idea | undefined;
+        const ideas = current.ideas.map((idea) => {
+          if (idea.id !== id) return idea;
+          let nextW = Math.max(72, w);
+          let nextH = Math.max(72, h);
+          if (idea.shape === "circle") nextW = nextH = Math.max(nextW, nextH);
+          if (idea.image && idea.shape === "box") {
+            const ratio = idea.imageW && idea.imageH ? idea.imageW / idea.imageH : idea.w / idea.h;
+            if (ratio >= 1) {
+              nextW = Math.max(48, Math.min(w, h * ratio));
+              nextH = nextW / ratio;
+            } else {
+              nextH = Math.max(48, Math.min(h, w / ratio));
+              nextW = nextH * ratio;
+            }
+          }
+          resized = withFit({ ...idea, w: nextW, h: nextH, baseW: nextW, baseH: nextH });
+          return resized;
+        });
+        let boundaries = current.boundaries ?? [];
+        if (resized?.boundaryId) {
+          boundaries = boundaries.map((boundary) =>
+            boundary.id === resized!.boundaryId ? growBoundaryToFit(boundary, resized!) : boundary,
+          );
+        }
+        return { ...current, ideas, boundaries };
+      });
+    },
+
+    moveBoundary: (id, x, y) => {
+      mutate(false, (board) => {
+        const boundary = (board.boundaries ?? []).find((item) => item.id === id);
+        if (!boundary) return board;
+        const dx = snap(x) - boundary.x;
+        const dy = snap(y) - boundary.y;
+        return {
+          ...board,
+          boundaries: (board.boundaries ?? []).map((item) =>
+            item.id === id ? { ...item, x: item.x + dx, y: item.y + dy } : item,
+          ),
+          ideas: board.ideas.map((idea) =>
+            idea.boundaryId === id ? { ...idea, x: idea.x + dx, y: idea.y + dy } : idea,
+          ),
+        };
+      });
+    },
+
+    resizeBoundary: (id, w, h) => {
+      mutate(false, (board) => {
+        const current = (board.boundaries ?? []).find((item) => item.id === id);
+        if (!current) return board;
+        let next: Boundary = {
+          ...current,
+          w: Math.max(120, w),
+          h: Math.max(120, h),
+        };
+        if (next.shape === "circle") next = { ...next, w: Math.max(next.w, next.h), h: Math.max(next.w, next.h) };
+        for (const idea of board.ideas) {
+          if (idea.boundaryId === id) next = growBoundaryToFit(next, idea);
+        }
+        return {
+          ...board,
+          boundaries: (board.boundaries ?? []).map((item) => item.id === id ? next : item),
+        };
+      });
+    },
+
     updateIdea: (id, patch) => {
-      mutate(!get().gesture, (board) => ({
-        ...board,
-        ideas: board.ideas.map((idea) => {
+      mutate(!get().gesture, (board) => {
+        const updated = board.ideas.map((idea) => {
           if (idea.id !== id) return idea;
           const flat = restoreBase(idea);
           const next: Idea = { ...flat, ...patch };
-          if (flat.image) next.shape = flat.shape;
           if (patch.text != null) next.text = patch.text.slice(0, MAX_TEXT);
           if (patch.shape === "circle") {
             const d = Math.max(flat.w, flat.h);
             next.w = d;
             next.h = d;
+            next.baseW = d;
+            next.baseH = d;
           }
           if (patch.shape === "box" && flat.shape === "circle") {
-            next.w = Math.max(flat.w + 48, 180);
-            next.h = 108;
+            if (flat.image) {
+              const ratio = flat.imageW && flat.imageH ? flat.imageW / flat.imageH : 1;
+              const side = Math.max(flat.w, flat.h);
+              next.w = ratio >= 1 ? side : side * ratio;
+              next.h = ratio >= 1 ? side / ratio : side;
+            } else {
+              next.w = Math.max(flat.w + 48, 180);
+              next.h = 108;
+            }
+            next.baseW = next.w;
+            next.baseH = next.h;
           }
           delete next.full;
-          if (board.mode === "logic") {
-            const size = logicSize(next.shape, Boolean(next.image));
-            return { ...next, w: size.w, h: size.h };
-          }
           return withFit(next);
-        }),
-      }));
+        });
+        const ideas = fitBoardIdeas(updated, board.mode, board.boundaries ?? []);
+        return {
+          ...board,
+          ideas,
+          boundaries: fitBoardBoundaries(board.boundaries ?? [], ideas),
+        };
+      });
     },
 
     addArrow: (fromId, fromPort, toId, toPort) => {
@@ -509,10 +804,18 @@ export const useStudio = create<StudioState>((set, get) => {
             (arrow) => arrow.fromId !== selection.id && arrow.toId !== selection.id,
           ),
         }));
-      } else {
+      } else if (selection.kind === "arrow") {
         mutate(true, (board) => ({
           ...board,
           arrows: board.arrows.filter((arrow) => arrow.id !== selection.id),
+        }));
+      } else {
+        mutate(true, (board) => ({
+          ...board,
+          boundaries: (board.boundaries ?? []).filter((boundary) => boundary.id !== selection.id),
+          ideas: board.ideas.map((idea) =>
+            idea.boundaryId === selection.id ? { ...idea, boundaryId: undefined } : idea,
+          ),
         }));
       }
       set({ selection: null, linkDraft: null });
@@ -523,25 +826,27 @@ export const useStudio = create<StudioState>((set, get) => {
       const board = currentBoard(state);
       if (board.ideas.length === 0 && template !== "free") {
         const seeded = boardFromTemplate(template, board.name === "Untitled" ? nextName(template, state.boards.filter((item) => item.id !== board.id)) : board.name, view);
-        const logic = board.mode === "logic";
-        const seededIdeas = logic ? relayoutLogic(seeded.ideas) : seeded.ideas;
+        const seededIdeas = fitBoardIdeas(seeded.ideas, board.mode, board.boundaries ?? []);
         mutate(true, (current) => ({
           ...current,
           template,
           name: seeded.name,
           ideas: seededIdeas,
           arrows: seeded.arrows,
-          camera: logic ? fitCamera(seededIdeas, view) : seeded.camera,
+          boundaries: fitBoardBoundaries(current.boundaries ?? [], seededIdeas),
+          camera: board.mode === "logic" ? fitCamera(seededIdeas, view) : seeded.camera,
         }));
         set({ selection: null, linkDraft: null, freeShape: template === "circles" ? "circle" : "box" });
         return;
       }
       mutate(true, (current) => {
         const converted = current.ideas.map((idea) => convertIdea(restoreBase(idea), template));
+        const ideas = fitBoardIdeas(converted, current.mode, current.boundaries ?? []);
         return {
           ...current,
           template,
-          ideas: current.mode === "logic" ? relayoutLogic(converted) : converted.map((idea) => withFit(idea)),
+          ideas,
+          boundaries: fitBoardBoundaries(current.boundaries ?? [], ideas),
         };
       });
       set({
@@ -553,7 +858,16 @@ export const useStudio = create<StudioState>((set, get) => {
     newBoard: (template, view) => {
       const state = get();
       const name = nextName(template, state.boards);
-      const board = template === "free" ? { ...boardFromTemplate("free", name, view), id: uid() } : boardFromTemplate(template, name, view);
+      const raw = template === "free"
+        ? { ...boardFromTemplate("free", name, view), id: uid() }
+        : boardFromTemplate(template, name, view);
+      const fitted = fitBoardIdeas(raw.ideas, raw.mode, raw.boundaries ?? []);
+      const boundaries = fitBoardBoundaries(raw.boundaries ?? [], fitted);
+      const board: Board = {
+        ...raw,
+        ideas: fitted,
+        boundaries,
+      };
       set({
         boards: [...state.boards, board],
         activeId: board.id,
@@ -604,6 +918,7 @@ export const useStudio = create<StudioState>((set, get) => {
           ...board,
           ideas: [],
           arrows: [],
+          boundaries: [],
           template: "free",
           camera: { x: 0, y: 0, zoom: 1 },
         }));
@@ -622,8 +937,13 @@ export const useStudio = create<StudioState>((set, get) => {
     setMode: (mode, view) => {
       if (currentBoard(get()).mode === mode) return;
       mutate(true, (board) => {
-        const ideas = mode === "logic" ? relayoutLogic(board.ideas) : board.ideas.map((idea) => withFit(idea));
-        return { ...board, mode, ideas, camera: fitCamera(ideas, view) };
+        const ideas = fitBoardIdeas(board.ideas, mode, board.boundaries ?? []);
+        const boundaries = fitBoardBoundaries(board.boundaries ?? [], ideas);
+        const bounds = [
+          ...ideas,
+          ...boundaries.map((boundary) => ({ ...boundary, text: "", tone: "paper" as Tone })),
+        ];
+        return { ...board, mode, ideas, boundaries, camera: fitCamera(bounds, view) };
       });
     },
 
@@ -640,7 +960,16 @@ export const useStudio = create<StudioState>((set, get) => {
         name = `${board.name} ${n}`;
         n += 1;
       }
-      const copy: Board = { ...JSON.parse(JSON.stringify(board)), id: uid(), name: name.slice(0, 60) };
+      const parsed = sanitize(JSON.parse(JSON.stringify(board)));
+      const imported = parsed?.boards.find((item) => item.id === board.id) ?? board;
+      const copy: Board = {
+        ...imported,
+        id: uid(),
+        name: name.slice(0, 60),
+        boundaries: imported.boundaries ?? [],
+        ideas: fitBoardIdeas(imported.ideas, imported.mode, imported.boundaries ?? []),
+      };
+      copy.boundaries = fitBoardBoundaries(copy.boundaries ?? [], copy.ideas);
       set({
         boards: [...state.boards, copy],
         activeId: copy.id,
@@ -668,7 +997,9 @@ export const useStudio = create<StudioState>((set, get) => {
           },
         },
         boards: state.boards.map((item) =>
-          item.id === board.id ? { ...item, ideas: snap.ideas, arrows: snap.arrows } : item,
+          item.id === board.id
+            ? { ...item, ideas: snap.ideas, arrows: snap.arrows, boundaries: snap.boundaries }
+            : item,
         ),
       });
     },
@@ -691,7 +1022,9 @@ export const useStudio = create<StudioState>((set, get) => {
           },
         },
         boards: state.boards.map((item) =>
-          item.id === board.id ? { ...item, ideas: snap.ideas, arrows: snap.arrows } : item,
+          item.id === board.id
+            ? { ...item, ideas: snap.ideas, arrows: snap.arrows, boundaries: snap.boundaries }
+            : item,
         ),
       });
     },

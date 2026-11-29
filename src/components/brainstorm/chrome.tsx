@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   Circle,
+  CircleDashed,
   Copy,
   Hand,
   ImagePlus,
@@ -13,6 +14,7 @@ import {
   Scan,
   Spline,
   Square,
+  SquareDashed,
   Trash2,
   Undo2,
 } from "lucide-react";
@@ -229,7 +231,7 @@ function HistoryButtons() {
   );
 }
 
-/** Pick one or more pictures and drop each onto the board as a square that shows the whole image. */
+/** Pick one or more pictures and drop them onto the board with their original proportions. */
 function PictureButton() {
   const input = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
@@ -245,7 +247,7 @@ function PictureButton() {
         const state = useStudio.getState();
         const board = state.active();
         const at = spawnAround(board.camera, board.ideas.length);
-        state.addPicture(at.x, at.y, image);
+        state.addPicture(at.x, at.y, image.src, image.width, image.height);
       } catch {
         failed += 1;
       }
@@ -286,8 +288,9 @@ export function Toolbar() {
   const template = useStudio((s) => s.active().template);
   const freeShape = useStudio((s) => s.freeShape);
   return (
-    <div className="absolute bottom-3 left-1/2 z-30 -translate-x-1/2 md:left-3 md:top-1/2 md:bottom-auto md:-translate-y-1/2 md:translate-x-0">
-      <div className="panel flex items-center gap-1 p-1 md:flex-col" role="toolbar" aria-label="Canvas tools">
+    <div className="absolute bottom-3 left-1/2 z-30 max-w-[calc(100vw-1.5rem)] -translate-x-1/2 md:left-3 md:top-1/2 md:bottom-auto md:max-w-none md:-translate-y-1/2 md:translate-x-0">
+      <div className="toolbar-scroll max-w-full overflow-x-auto md:max-w-none md:overflow-visible">
+        <div className="panel flex min-w-max flex-nowrap items-center gap-1 p-1 md:flex-col" role="toolbar" aria-label="Canvas tools">
         {TOOLS.map((item) => {
           const Icon = item.icon;
           const active = tool === item.id;
@@ -308,6 +311,33 @@ export function Toolbar() {
             </button>
           );
         })}
+        <span className="mx-1 h-6 w-px bg-line md:mx-0 md:my-1 md:h-px md:w-6" aria-hidden />
+        <button
+          type="button"
+          aria-label="Draw box boundary"
+          aria-pressed={tool === "frame-box"}
+          title="Draw box boundary"
+          className={cx(
+            "grid size-11 place-items-center rounded-xl",
+            tool === "frame-box" ? "bg-copper text-copper-ink" : "text-ink hover:bg-elevated",
+          )}
+          onClick={() => useStudio.getState().setTool("frame-box")}
+        >
+          <SquareDashed className="size-5" />
+        </button>
+        <button
+          type="button"
+          aria-label="Draw circle boundary"
+          aria-pressed={tool === "frame-circle"}
+          title="Draw circle boundary"
+          className={cx(
+            "grid size-11 place-items-center rounded-xl",
+            tool === "frame-circle" ? "bg-copper text-copper-ink" : "text-ink hover:bg-elevated",
+          )}
+          onClick={() => useStudio.getState().setTool("frame-circle")}
+        >
+          <CircleDashed className="size-5" />
+        </button>
         <PictureButton />
         {template === "free" && (
           <>
@@ -340,6 +370,7 @@ export function Toolbar() {
             </button>
           </>
         )}
+        </div>
       </div>
     </div>
   );
@@ -388,6 +419,7 @@ export function Hint() {
   else if (tool === "link") text = "Tap a point, then the point it links to. Or drag between points.";
   else if (tool === "idea") text = "Tap the canvas to drop an idea.";
   else if (tool === "pan") text = "Drag to move around. Pinch, or ctrl-scroll, to zoom.";
+  else if (tool === "frame-box" || tool === "frame-circle") text = "Drag on the canvas to draw a boundary. Ideas inside stay within it.";
   if (!text) return null;
   return (
     <p className="pointer-events-none absolute top-16 right-3 left-3 z-20 flex justify-center">
@@ -411,12 +443,54 @@ export function Inspector({
   const selection = useStudio((s) => s.selection);
   if (!selection || dragging) return null;
 
+  if (selection.kind === "boundary") {
+    const boundary = (board.boundaries ?? []).find((item) => item.id === selection.id);
+    if (!boundary) return null;
+    return (
+      <aside className="panel absolute inset-x-3 bottom-20 z-30 p-3 md:inset-x-auto md:right-3 md:bottom-auto md:top-[7.25rem] md:w-72">
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-xs font-medium text-muted">{boundary.shape === "circle" ? "Circle boundary" : "Box boundary"}</p>
+          <button
+            type="button"
+            className="text-xs font-medium text-muted"
+            onClick={() => useStudio.getState().select(null)}
+          >
+            Close
+          </button>
+        </div>
+        <p className="mt-2 text-sm leading-relaxed text-ink">
+          Ideas inside this outline move with it and stay contained. Drag its corner handle to resize it.
+        </p>
+        <button
+          type="button"
+          className="mt-3 flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-elevated text-sm font-medium text-ink"
+          onClick={() => useStudio.getState().deleteSelection()}
+        >
+          <Trash2 className="size-4" aria-hidden />
+          Delete boundary
+        </button>
+      </aside>
+    );
+  }
+
   if (selection.kind === "arrow") {
     const arrow = board.arrows.find((item) => item.id === selection.id);
     if (!arrow) return null;
     return (
       <aside className="panel absolute inset-x-3 bottom-20 z-30 p-3 md:inset-x-auto md:right-3 md:bottom-auto md:top-[7.25rem] md:w-72">
         <p className="text-xs font-medium text-muted">Arrow</p>
+        <p className="mt-2 text-sm leading-relaxed text-ink">
+          Drag the two copper handles on the arrow to shape its curve.
+        </p>
+        {(arrow.control1 || arrow.control2) && (
+          <button
+            type="button"
+            className="mt-2 flex h-10 w-full items-center justify-center rounded-xl bg-elevated text-sm font-medium text-ink"
+            onClick={() => useStudio.getState().updateArrow(arrow.id, { control1: undefined, control2: undefined })}
+          >
+            Reset curve
+          </button>
+        )}
         <label className="mt-2 block text-sm text-ink" htmlFor="arrow-label">
           Label
         </label>
@@ -527,37 +601,37 @@ export function Inspector({
             }}
             onBlur={() => useStudio.getState().endGesture()}
           />
-          <div className="mt-3 flex items-center gap-2" role="group" aria-label="Shape">
-            <button
-              type="button"
-              aria-label="Box"
-              aria-pressed={idea.shape === "box"}
-              className={cx(
-                "grid size-11 place-items-center rounded-xl",
-                idea.shape === "box" ? "bg-copper text-copper-ink" : "bg-elevated text-ink",
-              )}
-              onClick={() => useStudio.getState().updateIdea(idea.id, { shape: "box" })}
-            >
-              <Square className="size-4" />
-            </button>
-            <button
-              type="button"
-              aria-label="Circle"
-              aria-pressed={idea.shape === "circle"}
-              className={cx(
-                "grid size-11 place-items-center rounded-xl",
-                idea.shape === "circle" ? "bg-copper text-copper-ink" : "bg-elevated text-ink",
-              )}
-              onClick={() => useStudio.getState().updateIdea(idea.id, { shape: "circle" })}
-            >
-              <Circle className="size-4" />
-            </button>
-            <p className="min-w-0 flex-1 text-right text-xs text-muted">
-              {board.mode === "logic" ? "Text shrinks to fit" : `${idea.text.length}/${MAX_TEXT}`}
-            </p>
-          </div>
         </>
       )}
+      <div className="mt-3 flex items-center gap-2" role="group" aria-label="Shape">
+        <button
+          type="button"
+          aria-label="Box"
+          aria-pressed={idea.shape === "box"}
+          className={cx(
+            "grid size-11 place-items-center rounded-xl",
+            idea.shape === "box" ? "bg-copper text-copper-ink" : "bg-elevated text-ink",
+          )}
+          onClick={() => useStudio.getState().updateIdea(idea.id, { shape: "box" })}
+        >
+          <Square className="size-4" />
+        </button>
+        <button
+          type="button"
+          aria-label="Circle"
+          aria-pressed={idea.shape === "circle"}
+          className={cx(
+            "grid size-11 place-items-center rounded-xl",
+            idea.shape === "circle" ? "bg-copper text-copper-ink" : "bg-elevated text-ink",
+          )}
+          onClick={() => useStudio.getState().updateIdea(idea.id, { shape: "circle" })}
+        >
+          <Circle className="size-4" />
+        </button>
+        <p className="min-w-0 flex-1 text-right text-xs text-muted">
+          {board.mode === "logic" ? "Text and shape adapt" : picture ? "Drag corner to resize" : `${idea.text.length}/${MAX_TEXT}`}
+        </p>
+      </div>
       <div className="mt-3 grid grid-cols-5 gap-2" role="group" aria-label={picture ? "Frame color" : "Color"}>
         {TONES.map((tone) => (
           <button

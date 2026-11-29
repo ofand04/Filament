@@ -18,11 +18,11 @@ function load(file: File): Promise<HTMLImageElement> {
 }
 
 /**
- * Read a picture file and return it as a data URL.
+ * Read a picture file and return an optimized data URL with its source dimensions.
  * The picture keeps its exact proportions (never cropped or stretched); it is only
  * scaled down when larger than MAX_SIDE. Transparency is kept.
  */
-export async function readPicture(file: File): Promise<string> {
+export async function readPicture(file: File): Promise<{ src: string; width: number; height: number }> {
   if (!file.type.startsWith("image/")) throw new Error("Choose a picture file.");
   const image = await load(file);
   const w = image.naturalWidth || image.width;
@@ -37,5 +37,9 @@ export async function readPicture(file: File): Promise<string> {
   ctx.imageSmoothingQuality = "high";
   ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
   const webp = canvas.toDataURL("image/webp", 0.88);
-  return webp.startsWith("data:image/webp") ? webp : canvas.toDataURL("image/png");
+  return {
+    src: webp.startsWith("data:image/webp") ? webp : canvas.toDataURL("image/png"),
+    width: w,
+    height: h,
+  };
 }

@@ -55,7 +55,9 @@ export function wrapLines(text: string, maxWidth: number, measure: (t: string) =
 }
 
 export function boardBounds(board: Board) {
-  if (!board.ideas.length) return { minX: -400, minY: -300, maxX: 400, maxY: 300 };
+  if (!board.ideas.length && !(board.boundaries ?? []).length) {
+    return { minX: -400, minY: -300, maxX: 400, maxY: 300 };
+  }
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -66,6 +68,12 @@ export function boardBounds(board: Board) {
     maxX = Math.max(maxX, idea.x + hx);
     minY = Math.min(minY, idea.y - hy);
     maxY = Math.max(maxY, idea.y + hy);
+  }
+  for (const boundary of board.boundaries ?? []) {
+    minX = Math.min(minX, boundary.x - boundary.w / 2);
+    maxX = Math.max(maxX, boundary.x + boundary.w / 2);
+    minY = Math.min(minY, boundary.y - boundary.h / 2);
+    maxY = Math.max(maxY, boundary.y + boundary.h / 2);
   }
   return { minX, minY, maxX, maxY };
 }
@@ -120,6 +128,19 @@ export function buildSvg(
   for (const item of items) {
     arrowParts.push(stroke(item.curve.d, item.color, 1.75, item.merged ? undefined : markerId(item.color, style)));
   }
+
+  const boundaryParts: string[] = [];
+  for (const boundary of board.boundaries ?? []) {
+    if (boundary.shape === "circle") {
+      boundaryParts.push(
+        `<circle cx="${num(boundary.x)}" cy="${num(boundary.y)}" r="${num(Math.min(boundary.w, boundary.h) / 2)}" fill="none" stroke="${light ? "#81796e" : "#a3988b"}" stroke-width="2" stroke-dasharray="9 8"/>`,
+      );
+    } else {
+      boundaryParts.push(
+        `<rect x="${num(boundary.x - boundary.w / 2)}" y="${num(boundary.y - boundary.h / 2)}" width="${num(boundary.w)}" height="${num(boundary.h)}" rx="14" fill="none" stroke="${light ? "#81796e" : "#a3988b"}" stroke-width="2" stroke-dasharray="9 8"/>`,
+      );
+    }
+  }
   for (const merge of merges) {
     const d = `M ${num(merge.from.x)} ${num(merge.from.y)} L ${num(merge.to.x)} ${num(merge.to.y)}`;
     arrowParts.push(stroke(d, merge.color, 2.3, markerId(merge.color, style)));
@@ -147,18 +168,19 @@ export function buildSvg(
       ? `<circle cx="${num(idea.x)}" cy="${num(idea.y)}" r="${num(idea.w / 2)}" fill="${tone.fill}"${outline} filter="url(#fa-shadow)"/>`
       : `<rect x="${num(idea.x - idea.w / 2)}" y="${num(idea.y - idea.h / 2)}" width="${num(idea.w)}" height="${num(idea.h)}" rx="14" fill="${tone.fill}"${outline} filter="url(#fa-shadow)"/>`;
     if (idea.image) {
-      const inset = 6;
-      const side = idea.w - inset * 2;
       const clip = `fa-clip-${ideaParts.length}`;
-      defs.push(
-        `<clipPath id="${clip}"><rect x="${num(idea.x - side / 2)}" y="${num(idea.y - side / 2)}" width="${num(side)}" height="${num(side)}" rx="8"/></clipPath>`,
-      );
-      // "meet" = the whole picture, never cropped or stretched.
-      const picture = `<image href="${idea.image}" x="${num(idea.x - side / 2)}" y="${num(idea.y - side / 2)}" width="${num(side)}" height="${num(side)}" preserveAspectRatio="xMidYMid meet" clip-path="url(#${clip})"/>`;
+      if (circle) {
+        defs.push(`<clipPath id="${clip}"><circle cx="${num(idea.x)}" cy="${num(idea.y)}" r="${num(idea.w / 2)}"/></clipPath>`);
+      } else {
+        defs.push(
+          `<clipPath id="${clip}"><rect x="${num(idea.x - idea.w / 2)}" y="${num(idea.y - idea.h / 2)}" width="${num(idea.w)}" height="${num(idea.h)}" rx="14"/></clipPath>`,
+        );
+      }
+      const picture = `<image href="${idea.image}" x="${num(idea.x - idea.w / 2)}" y="${num(idea.y - idea.h / 2)}" width="${num(idea.w)}" height="${num(idea.h)}" preserveAspectRatio="${circle ? "xMidYMid slice" : "xMidYMid meet"}" clip-path="url(#${clip})"/>`;
       ideaParts.push(`${shape}${picture}`);
       continue;
     }
-    const textWidth = circle ? idea.w * 0.72 : idea.w - 32;
+    const textWidth = circle ? idea.w * 0.76 : idea.w - 32;
     const fits = (lineCount: number, fs: number) => {
       const height = lineCount * fs * LEADING;
       return circle ? Math.hypot(textWidth, height) <= idea.w - 14 : height <= idea.h - 24;
@@ -185,7 +207,7 @@ export function buildSvg(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
     `<title>${esc(board.name)}</title><defs>${defs.join("")}</defs>` +
     `<rect width="${width}" height="${height}" fill="${background}"/>` +
-    `<g transform="translate(${num(ox)} ${num(oy)})">${arrowParts.join("")}${labelParts.join("")}${ideaParts.join("")}</g></svg>`;
+    `<g transform="translate(${num(ox)} ${num(oy)})">${boundaryParts.join("")}${arrowParts.join("")}${labelParts.join("")}${ideaParts.join("")}</g></svg>`;
   return { svg, width, height, background };
 }
 

@@ -83,11 +83,18 @@ function cubic(p0: Point, p1: Point, p2: Point, p3: Point, t: number): Point {
   };
 }
 
-export function curve(from: Point, fromPort: Port, to: Point, toPort: Port): Curve {
+export function curve(
+  from: Point,
+  fromPort: Port,
+  to: Point,
+  toPort: Port,
+  control1?: Point,
+  control2?: Point,
+): Curve {
   const dist = Math.hypot(to.x - from.x, to.y - from.y) || 1;
   const pull = Math.min(168, Math.max(40, dist * 0.42));
-  const c1 = { x: from.x + DIR[fromPort].x * pull, y: from.y + DIR[fromPort].y * pull };
-  const c2 = { x: to.x + DIR[toPort].x * pull, y: to.y + DIR[toPort].y * pull };
+  const c1 = control1 ?? { x: from.x + DIR[fromPort].x * pull, y: from.y + DIR[fromPort].y * pull };
+  const c2 = control2 ?? { x: to.x + DIR[toPort].x * pull, y: to.y + DIR[toPort].y * pull };
   const mid = cubic(from, c1, c2, to, 0.5);
   const d = `M ${from.x} ${from.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${to.x} ${to.y}`;
   return { d, mid, from, to, c1, c2 };

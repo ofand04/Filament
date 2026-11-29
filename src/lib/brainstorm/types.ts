@@ -12,10 +12,20 @@ export type Tone =
   | "sky"
   | "lilac";
 export type Port = "n" | "e" | "s" | "w";
-export type Tool = "select" | "idea" | "link" | "pan";
-/** free: place anything anywhere. logic: one tidy grid, same size for every box / circle. */
+export type Tool = "select" | "idea" | "link" | "pan" | "frame-box" | "frame-circle";
+/** Free places nodes anywhere; Logic keeps nodes on a tidy grid. */
 export type Mode = "free" | "logic";
 export type ArrowStyle = "2d" | "3d";
+export type Point = { x: number; y: number };
+
+export type Boundary = {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  shape: Shape;
+};
 
 export type Idea = {
   id: string;
@@ -28,8 +38,13 @@ export type Idea = {
   tone: Tone;
   /** Legacy flag from the old "Full note" switch. Containers now always fit their text. */
   full?: boolean;
-  /** Imported picture (data URL). Picture ideas are squares that show the whole image. */
+  /** Imported picture (data URL). Its box frame follows the source aspect ratio. */
   image?: string;
+  /** Original picture dimensions, used to keep its frame proportional. */
+  imageW?: number;
+  imageH?: number;
+  /** Boundary that contains this idea, when it belongs to a drawn group. */
+  boundaryId?: string;
   /** Size before text growth, restored when the board goes to Logic mode. */
   baseW?: number;
   baseH?: number;
@@ -44,6 +59,9 @@ export type Arrow = {
   label: string;
   /** Hex color chosen by the user; undefined = automatic. */
   color?: string;
+  /** Optional custom Bezier handles, stored in board coordinates. */
+  control1?: Point;
+  control2?: Point;
 };
 
 export type Camera = {
@@ -58,6 +76,8 @@ export type Board = {
   template: Template;
   ideas: Idea[];
   arrows: Arrow[];
+  /** Optional for compatibility with boards saved by older versions. */
+  boundaries?: Boundary[];
   camera: Camera;
   mode: Mode;
   /** Show guide lines (the grid slots boxes and circles can sit in). */
@@ -70,11 +90,12 @@ export type Board = {
 export type Selection =
   | { kind: "idea"; id: string }
   | { kind: "arrow"; id: string }
+  | { kind: "boundary"; id: string }
   | null;
 
 /** Longest note a box or circle accepts. */
 export const MAX_TEXT = 1000;
-/** Side of a freshly imported picture (free mode). */
+/** Maximum side of a freshly imported picture in canvas units. */
 export const IMAGE_SIDE = 180;
 
 export const DEFAULT_BACKGROUND = "#12110f";

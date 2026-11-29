@@ -135,6 +135,15 @@ export function Studio() {
       <Inspector editingId={editingId} setEditingId={setEditingId} dragging={dragging} />
       <Welcome setEditingId={setEditingId} />
       <Notice />
+      <a
+        href="https://github.com/ofand04"
+        target="_blank"
+        rel="noopener noreferrer"
+        className="absolute bottom-3 left-3 z-20 rounded-md px-2 py-1 text-xs text-muted/75 transition hover:text-copper max-md:bottom-[5.25rem]"
+        aria-label="ofand04 GitHub profile"
+      >
+        ofand04
+      </a>
     </main>
   );
 }
